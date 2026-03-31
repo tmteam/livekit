@@ -1,7 +1,8 @@
 namespace LiveKit;
 
 /// <summary>
-/// Auto-unsubscribe on Dispose. Created via extension methods, not directly.
+/// Auto-unsubscribe on Dispose. Created via extension methods (<see cref="LiveExtensions"/>).
+/// <para>Double dispose is safe (no-op).</para>
 /// </summary>
 public sealed class Subscription : IDisposable
 {
@@ -18,6 +19,8 @@ public sealed class Subscription : IDisposable
 
 /// <summary>
 /// Collects multiple subscriptions for batch disposal.
+/// <para>Adding to a disposed bag throws <see cref="ObjectDisposedException"/>.</para>
+/// <para>Subscriptions are disposed in order of addition.</para>
 /// </summary>
 public class SubscriptionBag : IDisposable
 {
@@ -42,11 +45,11 @@ public class SubscriptionBag : IDisposable
 }
 
 /// <summary>
-/// Extension methods for subscribing to ILive, ILiveCollection, ILiveGroup.
+/// Extension methods for subscribing to LiveKit primitives.
 /// </summary>
 public static class LiveExtensions
 {
-    /// <summary>Subscribe to future changes only.</summary>
+    /// <summary>Subscribe to future changes only (untyped).</summary>
     public static Subscription Subscribe(this ILive source, Action<LiveUpdate> handler)
     {
         source.Changed += handler;
@@ -54,7 +57,9 @@ public static class LiveExtensions
     }
 
     /// <summary>
-    /// Subscribe and immediately receive current value, then all future changes.
+    /// Subscribe and immediately call handler with current value, then on all future changes.
+    /// <para>Warning: handler is called synchronously during this method. Avoid calling
+    /// from constructors before full initialization.</para>
     /// </summary>
     public static Subscription SubscribeWithCurrent(this ILive source, Action<LiveUpdate> handler)
     {
@@ -63,7 +68,7 @@ public static class LiveExtensions
         return new Subscription(() => source.Changed -= handler);
     }
 
-    /// <summary>Subscribe to typed ILive — handler receives T directly, no casting.</summary>
+    /// <summary>Subscribe to typed value changes — handler receives T directly, no casting.</summary>
     public static Subscription Subscribe<T>(this ILive<T> source, Action<T> handler)
     {
         void OnChanged(LiveUpdate u) => handler((T)u.Value!);
@@ -71,7 +76,10 @@ public static class LiveExtensions
         return new Subscription(() => source.Changed -= OnChanged);
     }
 
-    /// <summary>Subscribe to typed ILive with current value replay.</summary>
+    /// <summary>
+    /// Subscribe with current value replay (typed). Handler receives T directly.
+    /// <para>Warning: handler is called synchronously during this method.</para>
+    /// </summary>
     public static Subscription SubscribeWithCurrent<T>(this ILive<T> source, Action<T> handler)
     {
         handler(source.Value);
@@ -80,7 +88,7 @@ public static class LiveExtensions
         return new Subscription(() => source.Changed -= OnChanged);
     }
 
-    /// <summary>Subscribe to collection changes.</summary>
+    /// <summary>Subscribe to collection changes (add/remove).</summary>
     public static Subscription Subscribe<T>(
         this ILiveCollection<T> source, Action<CollectionChange<T>> handler)
     {
@@ -88,7 +96,7 @@ public static class LiveExtensions
         return new Subscription(() => source.Changed -= handler);
     }
 
-    /// <summary>Subscribe to group changes.</summary>
+    /// <summary>Subscribe to group changes (update/add/remove/replace).</summary>
     public static Subscription Subscribe<TKey, TItem>(
         this ILiveGroup<TKey, TItem> source, Action<LiveGroupChange<TKey, TItem>> handler)
         where TItem : ILive
@@ -98,8 +106,10 @@ public static class LiveExtensions
     }
 
     /// <summary>
-    /// Subscribe to an ILive. When value changes, dispose previous inner subscriptions
-    /// and run builder with new value + fresh bag.
+    /// Subscribe to ILive with automatic inner subscription management.
+    /// When value changes, previous inner bag is disposed and builder runs with new value + fresh bag.
+    /// <para>Builder is called immediately with current value.</para>
+    /// <para>Dispose the returned IDisposable to clean up outer + current inner subscriptions.</para>
     /// </summary>
     public static IDisposable SubscribeNested<T>(
         this ILive<T> source,
@@ -122,7 +132,8 @@ public static class LiveExtensions
     }
 
     /// <summary>
-    /// Syntactic sugar: source.Subscribe(handler).AddTo(bag)
+    /// Syntactic sugar: <c>source.Subscribe(handler).AddTo(bag)</c>
+    /// instead of <c>bag.Add(source.Subscribe(handler))</c>.
     /// </summary>
     public static T AddTo<T>(this T subscription, SubscriptionBag bag) where T : IDisposable
     {

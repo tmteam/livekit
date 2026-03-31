@@ -2,22 +2,34 @@ namespace LiveKit;
 
 /// <summary>
 /// Observable read-only collection with batched change notifications.
-/// Single Changed event covers add, remove, and mixed operations.
+/// <para>Not thread-safe. All mutations and reads must happen on the same thread.</para>
 /// </summary>
 public interface ILiveCollection<T> : IEnumerable<T>
 {
+    /// <summary>Current number of items. Reflects immediate state (even inside batch).</summary>
     int Count { get; }
+    
+    /// <summary>
+    /// Fires when items are added or removed.
+    /// <para>Single event per mutation (or per batch). Carries Added[] and Removed[] lists.</para>
+    /// <para>ReplaceAll generates Removed=[old items] + Added=[new items] in one event.</para>
+    /// </summary>
     event Action<CollectionChange<T>> Changed;
 }
 
 /// <summary>
-/// Describes what changed in a collection — added and/or removed items.
-/// Read-only for consumers. Created internally by LiveCollection.
+/// Event payload for <see cref="ILiveCollection{T}.Changed"/>.
+/// Struct (zero allocations).
 /// </summary>
 public readonly struct CollectionChange<T>
 {
+    /// <summary>Items that were added in this change.</summary>
     public IReadOnlyList<T> Added { get; }
+    
+    /// <summary>Items that were removed in this change.</summary>
     public IReadOnlyList<T> Removed { get; }
+    
+    /// <summary>True if anything changed.</summary>
     public bool HasChanges => Added.Count > 0 || Removed.Count > 0;
 
     internal CollectionChange(IReadOnlyList<T> added, IReadOnlyList<T> removed)

@@ -3,9 +3,12 @@ using System.Collections;
 namespace LiveKit;
 
 /// <summary>
-/// Mutable implementation of ILiveCollection&lt;T&gt;.
-/// Supports single-item and batched operations via Batch().
-/// Events fire on the calling thread — consumers are responsible for UI dispatch.
+/// Mutable implementation of <see cref="ILiveCollection{T}"/>.
+/// Supports single-item and batched operations.
+/// <para>Allows duplicates. Items are compared by reference (or Equals) for Remove.</para>
+/// <para>Count and Snapshot reflect immediate state even inside batch. 
+/// Changed event fires after batch ends.</para>
+/// <para>Not thread-safe. Concurrent access corrupts state.</para>
 /// </summary>
 public class LiveCollection<T> : ILiveCollection<T>
 {
@@ -14,11 +17,15 @@ public class LiveCollection<T> : ILiveCollection<T>
     private List<T>? _pendingAdded;
     private List<T>? _pendingRemoved;
 
+    /// <inheritdoc/>
     public int Count => _items.Count;
+    
+    /// <inheritdoc/>
     public event Action<CollectionChange<T>>? Changed;
 
-    // ── Single-item operations (fire immediately outside batch) ──
+    // ── Single-item operations ───────────────────────────────
 
+    /// <summary>Add item. Fires Changed immediately (or accumulates in batch).</summary>
     public void Add(T item)
     {
         _items.Add(item);
@@ -28,6 +35,7 @@ public class LiveCollection<T> : ILiveCollection<T>
             Changed?.Invoke(new CollectionChange<T>(new[] { item }, Array.Empty<T>()));
     }
 
+    /// <summary>Remove first occurrence. Returns false if not found (no event).</summary>
     public bool Remove(T item)
     {
         if (!_items.Remove(item))
@@ -40,6 +48,7 @@ public class LiveCollection<T> : ILiveCollection<T>
         return true;
     }
 
+    /// <summary>Remove all items. No event if already empty.</summary>
     public void Clear()
     {
         if (_items.Count == 0) return;
@@ -52,9 +61,9 @@ public class LiveCollection<T> : ILiveCollection<T>
             Changed?.Invoke(new CollectionChange<T>(Array.Empty<T>(), removed));
     }
 
-    // ── Bulk operations (single notification each) ────────────────
+    // ── Bulk operations (single event each) ──────────────────
 
-    /// <summary>Add multiple items — one event.</summary>
+    /// <summary>Add multiple items — one Changed event with all in Added[].</summary>
     public void AddRange(IEnumerable<T> items)
     {
         using (Batch())
@@ -62,7 +71,7 @@ public class LiveCollection<T> : ILiveCollection<T>
                 Add(item);
     }
 
-    /// <summary>Remove multiple items — one event.</summary>
+    /// <summary>Remove multiple items — one Changed event. Items not in collection are silently skipped.</summary>
     public void RemoveRange(IEnumerable<T> items)
     {
         using (Batch())
@@ -70,7 +79,9 @@ public class LiveCollection<T> : ILiveCollection<T>
                 Remove(item);
     }
 
-    /// <summary>Replace entire contents — one event with Removed (old) + Added (new).</summary>
+    /// <summary>
+    /// Replace entire contents atomically. One Changed event with Removed=[old] + Added=[new].
+    /// </summary>
     public void ReplaceAll(IEnumerable<T> newItems)
     {
         using (Batch())
@@ -81,8 +92,12 @@ public class LiveCollection<T> : ILiveCollection<T>
         }
     }
 
-    // ── Batch operation (nested-safe, single notification) ───────
+    // ── Batch (nested-safe) ──────────────────────────────────
 
+    /// <summary>
+    /// Start a batch. Changes inside batch accumulate. Event fires when outermost batch ends.
+    /// <para>Nested batches are safe — inner Dispose does nothing, only outermost fires.</para>
+    /// </summary>
     public BatchScope Batch() => new BatchScope(this);
 
     private void StartBatch()
@@ -96,8 +111,7 @@ public class LiveCollection<T> : ILiveCollection<T>
 
     private void EndBatch()
     {
-        if (--_batchDepth > 0)
-            return;
+        if (--_batchDepth > 0) return;
 
         var added = _pendingAdded!;
         var removed = _pendingRemoved!;
@@ -116,16 +130,21 @@ public class LiveCollection<T> : ILiveCollection<T>
         public void Dispose() => _owner.EndBatch();
     }
 
-    // ── Snapshot ────────────────────────────────────────────────
+    // ── Snapshot ──────────────────────────────────────────────
 
+    /// <summary>Copy current items to a new list. Reflects immediate state (even inside batch).</summary>
     public List<T> Snapshot() => new List<T>(_items);
 
-    // ── Cleanup ────────────────────────────────────────────────
+    // ── Cleanup ──────────────────────────────────────────────
 
-    /// <summary>Drop all external subscriptions to this collection's Changed event.</summary>
+    /// <summary>
+    /// Remove all subscribers from Changed. Subscribers are NOT notified about removal.
+    /// New subscriptions after this call work normally.
+    /// </summary>
     public void DropAllSubscriptions() => Changed = null;
 
-    // ── IEnumerable ──────────────────────────────────────────────
+
+    // ── IEnumerable ──────────────────────────────────────────
 
     public IEnumerator<T> GetEnumerator() => _items.GetEnumerator();
     IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();

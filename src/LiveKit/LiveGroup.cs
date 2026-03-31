@@ -3,10 +3,15 @@ using System.Collections;
 namespace LiveKit;
 
 /// <summary>
-/// Mutable implementation of ILiveGroup with typed items.
-/// Auto-subscribes to each item's Changed event — no manual NotifyItemUpdated needed.
-/// Supports batched change notifications. Nested Batch() calls are safe.
-/// Events fire on the calling thread.
+/// Mutable implementation of <see cref="ILiveGroup{TKey,TItem}"/>.
+/// <para><b>Auto-tracking:</b> subscribes to item.Changed at Add(), unsubscribes at Remove()/Replace().
+/// When a Live value changes — group detects automatically, no manual notification needed.</para>
+/// <para><b>Batching:</b> using(group.Batch()) accumulates changes. Only outermost batch fires event.
+/// Nested batches are safe.</para>
+/// <para><b>Key overwrite:</b> Add() with existing key overwrites. Old item is unsubscribed.</para>
+/// <para><b>Multi-group:</b> one Live can be in multiple groups. All groups receive notifications.</para>
+/// <para><b>Snapshot/Count:</b> reflect immediate state, even inside batch.</para>
+/// <para>Not thread-safe. Concurrent access corrupts state (Dictionary is not thread-safe).</para>
 /// </summary>
 public class LiveGroup<TKey, TItem> : ILiveGroup<TKey, TItem>
     where TItem : ILive
@@ -19,16 +24,23 @@ public class LiveGroup<TKey, TItem> : ILiveGroup<TKey, TItem>
     private List<(TKey Key, TItem Item)>? _batchRemoved;
     private List<(TKey Key, TItem Old, TItem New)>? _batchReplaced;
 
+    /// <inheritdoc/>
     public int Count => _items.Count;
+    
+    /// <inheritdoc/>
     public event Action<LiveGroupChange<TKey, TItem>>? Changed;
 
+    /// <inheritdoc/>
     public TItem? this[TKey key] => _items.TryGetValue(key, out var item) ? item : default;
 
     // ── Add / Remove / Replace ─────────────────────────────
 
+    /// <summary>
+    /// Add item with key. Subscribes to item.Changed for auto-tracking.
+    /// <para>If key exists, old item is unsubscribed and overwritten.</para>
+    /// </summary>
     public void Add(TKey key, TItem item)
     {
-        // If key already exists, unsubscribe from old item first
         if (_items.TryGetValue(key, out var existing))
         {
             existing.Changed -= OnItemChanged;
@@ -45,6 +57,9 @@ public class LiveGroup<TKey, TItem> : ILiveGroup<TKey, TItem>
             Changed?.Invoke(LiveGroupChange<TKey, TItem>.OnlyAdded(key, item));
     }
 
+    /// <summary>
+    /// Remove item by key. Unsubscribes from item.Changed. Returns false if key not found.
+    /// </summary>
     public bool Remove(TKey key)
     {
         if (!_items.TryGetValue(key, out var item))
@@ -66,6 +81,9 @@ public class LiveGroup<TKey, TItem> : ILiveGroup<TKey, TItem>
         return true;
     }
 
+    /// <summary>
+    /// Replace item at key. Unsubscribes old, subscribes new. No-op if key not found.
+    /// </summary>
     public void Replace(TKey key, TItem newItem)
     {
         if (!_items.TryGetValue(key, out var oldItem))
@@ -88,7 +106,7 @@ public class LiveGroup<TKey, TItem> : ILiveGroup<TKey, TItem>
         }
     }
 
-    // ── Auto-tracking: item Changed → group knows ──────────
+    // ── Auto-tracking ──────────────────────────────────────
 
     private void OnItemChanged(LiveUpdate u)
     {
@@ -106,8 +124,12 @@ public class LiveGroup<TKey, TItem> : ILiveGroup<TKey, TItem>
         }
     }
 
-    // ── Batch (nested-safe, using pattern) ─────────────────
+    // ── Batch ──────────────────────────────────────────────
 
+    /// <summary>
+    /// Start a batch. All changes accumulate until outermost batch ends.
+    /// <para>Nested batches are safe. Inner Dispose does nothing.</para>
+    /// </summary>
     public BatchScope Batch() => new BatchScope(this);
 
     private void StartBatch()
@@ -143,13 +165,18 @@ public class LiveGroup<TKey, TItem> : ILiveGroup<TKey, TItem>
 
     // ── Snapshot ───────────────────────────────────────────
 
+    /// <summary>Copy all current values to a dictionary. Reflects immediate state.</summary>
     public Dictionary<TKey, object?> Snapshot()
         => _items.ToDictionary(kv => kv.Key, kv => kv.Value.Value);
 
     // ── Cleanup ───────────────────────────────────────────
 
-    /// <summary>Drop all external subscriptions to this group's Changed event.</summary>
+    /// <summary>
+    /// Remove all external subscribers from Changed. Internal auto-tracking stays active.
+    /// Subscribers are NOT notified about removal. New subscriptions work normally.
+    /// </summary>
     public void DropAllSubscriptions() => Changed = null;
+
 
     // ── IEnumerable ────────────────────────────────────────
 
@@ -158,6 +185,6 @@ public class LiveGroup<TKey, TItem> : ILiveGroup<TKey, TItem>
 }
 
 /// <summary>
-/// Shortcut: LiveGroup with untyped ILive items.
+/// Shortcut: LiveGroup with untyped <see cref="ILive"/> items. For mixed-type groups.
 /// </summary>
 public class LiveGroup<TKey> : LiveGroup<TKey, ILive> { }
