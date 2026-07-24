@@ -14,19 +14,18 @@ namespace LiveKit;
 /// <para>Not thread-safe. Concurrent access corrupts state (Dictionary is not thread-safe).</para>
 /// </summary>
 public class LiveGroup<TKey, TItem> : ILiveGroup<TKey, TItem>
+    where TKey : notnull
     where TItem : ILive
 {
     private readonly Dictionary<TKey, TItem> _items = new();
-    private readonly Dictionary<ILive, TKey> _reverseMap = new();
+    private readonly Dictionary<TKey, ItemChangeSubscription> _itemChangedSubscriptions = new();
+    private readonly Dictionary<TKey, BatchOriginal> _batchOriginalItems = new();
+    private readonly HashSet<TKey> _batchUpdatedKeys = new();
     private int _batchDepth;
-    private List<(TKey Key, TItem Item)>? _batchUpdated;
-    private List<(TKey Key, TItem Item)>? _batchAdded;
-    private List<(TKey Key, TItem Item)>? _batchRemoved;
-    private List<(TKey Key, TItem Old, TItem New)>? _batchReplaced;
 
     /// <inheritdoc/>
     public int Count => _items.Count;
-    
+
     /// <inheritdoc/>
     public event Action<LiveGroupChange<TKey, TItem>>? Changed;
 
@@ -41,19 +40,29 @@ public class LiveGroup<TKey, TItem> : ILiveGroup<TKey, TItem>
     /// </summary>
     public void Add(TKey key, TItem item)
     {
+        ArgumentNullException.ThrowIfNull(item);
         if (_items.TryGetValue(key, out var existing))
         {
-            existing.Changed -= OnItemChanged;
-            _reverseMap.Remove(existing);
+            if (ReferenceEquals(existing, item))
+                return;
+
+            CaptureBatchOriginal(key);
+            UnsubscribeFromItem(key, existing);
+            _items[key] = item;
+            SubscribeToItem(key, item);
+
+            if (_batchDepth > 0)
+                _batchUpdatedKeys.Remove(key);
+            else
+                Changed?.Invoke(LiveGroupChange<TKey, TItem>.OnlyReplaced(key, existing, item));
+            return;
         }
 
-        _items[key] = item;
-        _reverseMap[item] = key;
-        item.Changed += OnItemChanged;
+        CaptureBatchOriginal(key);
+        _items.Add(key, item);
+        SubscribeToItem(key, item);
 
-        if (_batchDepth > 0)
-            _batchAdded!.Add((key, item));
-        else
+        if (_batchDepth == 0)
             Changed?.Invoke(LiveGroupChange<TKey, TItem>.OnlyAdded(key, item));
     }
 
@@ -65,63 +74,100 @@ public class LiveGroup<TKey, TItem> : ILiveGroup<TKey, TItem>
         if (!_items.TryGetValue(key, out var item))
             return false;
 
-        item.Changed -= OnItemChanged;
+        CaptureBatchOriginal(key);
+        UnsubscribeFromItem(key, item);
         _items.Remove(key);
-        _reverseMap.Remove(item);
 
         if (_batchDepth > 0)
-        {
-            _batchRemoved!.Add((key, item));
-            _batchUpdated?.RemoveAll(u => EqualityComparer<TKey>.Default.Equals(u.Key, key));
-        }
+            _batchUpdatedKeys.Remove(key);
         else
-        {
             Changed?.Invoke(LiveGroupChange<TKey, TItem>.OnlyRemoved(key, item));
-        }
         return true;
     }
 
     /// <summary>
-    /// Replace item at key. Unsubscribes old, subscribes new. No-op if key not found.
+    /// Replace item at key. Unsubscribes old and subscribes new.
+    /// Returns false if the key is missing or already references the same item.
     /// </summary>
-    public void Replace(TKey key, TItem newItem)
+    public bool Replace(TKey key, TItem newItem)
     {
+        ArgumentNullException.ThrowIfNull(newItem);
         if (!_items.TryGetValue(key, out var oldItem))
-            return;
+            return false;
+        if (ReferenceEquals(oldItem, newItem))
+            return false;
 
-        oldItem.Changed -= OnItemChanged;
+        CaptureBatchOriginal(key);
+        UnsubscribeFromItem(key, oldItem);
         _items[key] = newItem;
-        _reverseMap.Remove(oldItem);
-        _reverseMap[newItem] = key;
-        newItem.Changed += OnItemChanged;
+        SubscribeToItem(key, newItem);
 
         if (_batchDepth > 0)
-        {
-            _batchReplaced!.Add((key, oldItem, newItem));
-            _batchUpdated?.RemoveAll(u => EqualityComparer<TKey>.Default.Equals(u.Key, key));
-        }
+            _batchUpdatedKeys.Remove(key);
         else
-        {
             Changed?.Invoke(LiveGroupChange<TKey, TItem>.OnlyReplaced(key, oldItem, newItem));
-        }
+        return true;
     }
 
     // ── Auto-tracking ──────────────────────────────────────
 
-    private void OnItemChanged(LiveUpdate u)
+    private void SubscribeToItem(TKey key, TItem item)
     {
-        if (u.Source is not TItem item) return;
-        if (!_reverseMap.TryGetValue(item, out var key)) return;
-
-        if (_batchDepth > 0)
+        if (item is ILiveChangeSignal signal)
         {
-            if (!_batchUpdated!.Any(x => EqualityComparer<TKey>.Default.Equals(x.Key, key)))
-                _batchUpdated.Add((key, item));
+            Action handler = () => OnItemChanged(key, item);
+            _itemChangedSubscriptions.Add(key, new ItemChangeSubscription(handler, null));
+            signal.Invalidated += handler;
         }
         else
         {
-            Changed?.Invoke(LiveGroupChange<TKey, TItem>.OnlyUpdated(key, item));
+            Action<LiveUpdate> handler = update =>
+            {
+                if (ReferenceEquals(update.Source, item))
+                    OnItemChanged(key, item);
+            };
+            _itemChangedSubscriptions.Add(key, new ItemChangeSubscription(null, handler));
+            item.Changed += handler;
         }
+    }
+
+    private void UnsubscribeFromItem(TKey key, TItem item)
+    {
+        if (!_itemChangedSubscriptions.Remove(key, out var subscription))
+            return;
+        if (subscription.SignalHandler != null && item is ILiveChangeSignal signal)
+            signal.Invalidated -= subscription.SignalHandler;
+        if (subscription.UpdateHandler != null)
+            item.Changed -= subscription.UpdateHandler;
+    }
+
+    private void OnItemChanged(TKey key, TItem item)
+    {
+        if (!_items.TryGetValue(key, out var current) || !ReferenceEquals(current, item))
+            return;
+
+        if (_batchDepth > 0)
+            _batchUpdatedKeys.Add(key);
+        else
+            Changed?.Invoke(LiveGroupChange<TKey, TItem>.OnlyUpdated(key, item));
+    }
+
+    private readonly record struct ItemChangeSubscription(
+        Action? SignalHandler,
+        Action<LiveUpdate>? UpdateHandler);
+
+    private readonly record struct BatchOriginal(bool Existed, TItem? Item);
+
+    private void CaptureBatchOriginal(TKey key)
+    {
+        if (_batchDepth == 0 || _batchOriginalItems.ContainsKey(key))
+            return;
+
+        _batchOriginalItems.Add(
+            key,
+            _items.TryGetValue(key, out var item)
+                ? new BatchOriginal(true, item)
+                : new BatchOriginal(false, default));
     }
 
     // ── Batch ──────────────────────────────────────────────
@@ -136,31 +182,78 @@ public class LiveGroup<TKey, TItem> : ILiveGroup<TKey, TItem>
     {
         if (_batchDepth++ == 0)
         {
-            _batchUpdated = new();
-            _batchAdded = new();
-            _batchRemoved = new();
-            _batchReplaced = new();
+            _batchOriginalItems.Clear();
+            _batchUpdatedKeys.Clear();
         }
     }
 
     private void EndBatch()
     {
+        if (_batchDepth <= 0)
+            throw new InvalidOperationException("No active batch to end.");
         if (--_batchDepth > 0) return;
 
+        var originalItems = _batchOriginalItems;
+        var updatedKeys = _batchUpdatedKeys;
+        var updated = new List<(TKey, TItem)>(updatedKeys.Count);
+        var added = new List<(TKey, TItem)>();
+        var removed = new List<(TKey, TItem)>();
+        var replaced = new List<(TKey, TItem, TItem)>();
+
+        foreach (var (key, original) in originalItems)
+        {
+            var existsNow = _items.TryGetValue(key, out var currentItem);
+
+            if (!original.Existed)
+            {
+                if (existsNow)
+                    added.Add((key, currentItem!));
+                continue;
+            }
+
+            var oldItem = original.Item!;
+            if (!existsNow)
+                removed.Add((key, oldItem));
+            else if (!ReferenceEquals(oldItem, currentItem))
+                replaced.Add((key, oldItem, currentItem!));
+            else if (updatedKeys.Contains(key))
+                updated.Add((key, currentItem!));
+        }
+
+        foreach (var key in updatedKeys)
+        {
+            if (originalItems.ContainsKey(key))
+                continue;
+            if (_items.TryGetValue(key, out var item))
+                updated.Add((key, item));
+        }
+
         var change = new LiveGroupChange<TKey, TItem>(
-            _batchUpdated!, _batchAdded!, _batchRemoved!, _batchReplaced!);
-        _batchUpdated = _batchAdded = _batchRemoved = null;
-        _batchReplaced = null;
+            updated, added, removed, replaced);
+        _batchOriginalItems.Clear();
+        _batchUpdatedKeys.Clear();
 
         if (change.HasChanges)
             Changed?.Invoke(change);
     }
 
-    public readonly struct BatchScope : IDisposable
+    public sealed class BatchScope : IDisposable
     {
-        private readonly LiveGroup<TKey, TItem> _owner;
-        internal BatchScope(LiveGroup<TKey, TItem> owner) { _owner = owner; _owner.StartBatch(); }
-        public void Dispose() => _owner.EndBatch();
+        private LiveGroup<TKey, TItem>? _owner;
+
+        internal BatchScope(LiveGroup<TKey, TItem> owner)
+        {
+            _owner = owner;
+            owner.StartBatch();
+        }
+
+        public void Dispose()
+        {
+            var owner = _owner;
+            if (owner == null) return;
+            _owner = null;
+            owner.EndBatch();
+        }
     }
 
     // ── Snapshot ───────────────────────────────────────────
@@ -187,4 +280,6 @@ public class LiveGroup<TKey, TItem> : ILiveGroup<TKey, TItem>
 /// <summary>
 /// Shortcut: LiveGroup with untyped <see cref="ILive"/> items. For mixed-type groups.
 /// </summary>
-public class LiveGroup<TKey> : LiveGroup<TKey, ILive> { }
+public class LiveGroup<TKey> : LiveGroup<TKey, ILive>
+    where TKey : notnull
+{ }

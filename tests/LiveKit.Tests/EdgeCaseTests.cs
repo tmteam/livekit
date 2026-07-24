@@ -243,9 +243,9 @@ public class LiveGroupEdgeCases
             group.Remove("bg");
         }
 
-        // Added then removed = net zero? Or both in lists?
+        // The batch reports a net delta, so add + remove cancels out.
         Assert.Equal(0, group.Count);
-        Assert.True(lastChange!.Value.HasChanges);
+        Assert.Null(lastChange);
     }
 
     [Fact]
@@ -292,10 +292,9 @@ public class LiveGroupEdgeCases
         LiveGroupChange<string, ILive>? lastChange = null;
         group.Changed += c => lastChange = c;
 
-        group.Replace("text", item);  // replace with itself
+        group.Replace("text", item);  // replace with itself is a no-op
 
-        Assert.NotNull(lastChange);
-        Assert.Single(lastChange!.Value.Replaced);
+        Assert.Null(lastChange);
         Assert.Equal(1, group.Count);
     }
 

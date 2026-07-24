@@ -394,25 +394,33 @@ public class ComputedFromGroupTests
 public class ComputedCircularDependencyTests
 {
     [Fact]
-    public void CircularDependency_Throws()
+    public void ReentrantDependency_Throws()
     {
-        // a depends on b, b depends on a → circular
-        var a = new Live<int>(1);
-        var b = new Live<int>(1);
+        var source = new Live<int>(1);
+        using var computed = source.Computed(value => value + 1);
+        computed.Changed += _ => source.Value++;
 
-        // computedA reads b
-        using var computedA = new ILive[] { b }.Computed<int>(() => b.Value + 1);
-        // computedB reads computedA
-        using var computedB = new ILive[] { computedA }.Computed<int>(() => computedA.Value + 1);
+        Assert.Throws<InvalidOperationException>(() => source.Value = 2);
+    }
 
-        // Now make computedA also depend on computedB — but we can't add deps after creation
-        // Instead, test indirect: Computed chain that's too deep
-        var chain = Enumerable.Range(0, 15).Aggregate(
-            (ILive<int>)a,
-            (prev, _) => prev.Computed(v => v + 1));
+    [Fact]
+    public void DeepAcyclicChain_IsSupported()
+    {
+        var source = new Live<int>(0);
+        ILive<int> tail = source;
+        var computed = new List<IDisposable>();
 
-        // Setting a triggers cascade of 15 recomputes
-        // Should throw if depth > 10
-        Assert.Throws<InvalidOperationException>(() => a.Value = 2);
+        for (var i = 0; i < 100; i++)
+        {
+            var next = tail.Computed(value => value + 1);
+            computed.Add(next);
+            tail = next;
+        }
+
+        source.Value = 1;
+
+        Assert.Equal(101, tail.Value);
+        foreach (var item in computed)
+            item.Dispose();
     }
 }

@@ -7,18 +7,24 @@ namespace LiveKit;
 /// <para>Reentrance guard: setting Value inside a Changed handler throws <see cref="InvalidOperationException"/>.</para>
 /// <para>Not thread-safe. Concurrent read/write from different threads corrupts state.</para>
 /// </summary>
-public class Live<T> : ILive<T>
+public class Live<T> : ILive<T>, ILiveChangeSignal
 {
     private T _value;
     private readonly bool _alwaysNotify;
+    private readonly IEqualityComparer<T> _comparer;
     private bool _firing;
 
     /// <param name="initialValue">Starting value.</param>
     /// <param name="alwaysNotify">If true, fires Changed even when new value equals old.</param>
-    public Live(T initialValue = default!, bool alwaysNotify = false)
+    /// <param name="comparer">Optional equality comparer used for deduplication.</param>
+    public Live(
+        T initialValue = default!,
+        bool alwaysNotify = false,
+        IEqualityComparer<T>? comparer = null)
     {
         _value = initialValue;
         _alwaysNotify = alwaysNotify;
+        _comparer = comparer ?? EqualityComparer<T>.Default;
     }
 
     /// <summary>
@@ -30,7 +36,7 @@ public class Live<T> : ILive<T>
         get => _value;
         set
         {
-            if (!_alwaysNotify && EqualityComparer<T>.Default.Equals(_value, value))
+            if (!_alwaysNotify && _comparer.Equals(_value, value))
                 return;
             if (_firing)
                 throw new InvalidOperationException(
@@ -40,7 +46,11 @@ public class Live<T> : ILive<T>
             _firing = true;
             try
             {
-                Changed?.Invoke(new LiveUpdate(this, value));
+                Invalidated?.Invoke();
+                ValueChanged?.Invoke(value);
+                var changed = Changed;
+                if (changed != null)
+                    changed(new LiveUpdate(this, value));
             }
             finally
             {
@@ -50,17 +60,32 @@ public class Live<T> : ILive<T>
     }
 
     object? ILive.Value => Value;
-    
+
     /// <inheritdoc/>
     public Type ValueType => typeof(T);
 
     /// <inheritdoc/>
     public event Action<LiveUpdate>? Changed;
 
+    /// <inheritdoc/>
+    public event Action<T>? ValueChanged;
+
+    event Action ILiveChangeSignal.Invalidated
+    {
+        add => Invalidated += value;
+        remove => Invalidated -= value;
+    }
+
+    private event Action? Invalidated;
+
     /// <summary>
     /// Remove all subscribers from Changed event. Subscribers are NOT notified about removal.
     /// New subscriptions after this call work normally.
     /// </summary>
-    public void DropAllSubscriptions() => Changed = null;
+    public void DropAllSubscriptions()
+    {
+        Changed = null;
+        ValueChanged = null;
+    }
 
 }

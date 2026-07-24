@@ -14,7 +14,7 @@ string current = name.Value;
 
 // Push
 name.Subscribe(u => Console.WriteLine(u.Value));        // untyped
-name.Subscribe(val => Console.WriteLine(val));           // typed, no cast
+name.Subscribe(val => Console.WriteLine(val));           // typed, no cast or boxing
 name.SubscribeWithCurrent(val => Render(val));           // immediate + future
 
 name.Value = "Bob";  // fires Changed
@@ -22,6 +22,7 @@ name.Value = "Bob";  // no event (dedup via EqualityComparer<T>.Default)
 ```
 
 - Read-only `Value` for consumers. Owner sets it.
+- Typed subscriptions use an allocation-free event path. Untyped updates box value types.
 - Dedup by default. `alwaysNotify: true` to override.
 - Reentrant set inside Changed handler → `InvalidOperationException`.
 - Not thread-safe. Concurrent access corrupts internal state.
@@ -71,8 +72,9 @@ Dictionary<string, object?> snap = display.Snapshot(); // all values
 ```
 
 - Auto-tracking: subscribes to item.Changed at `Add()`, unsubscribes at `Remove()`/`Replace()`.
-- Add with existing key overwrites (old item unsubscribed).
+- Add with an existing key reports `Replaced` and unsubscribes the old item.
 - One `Live<T>` can be in multiple groups — all receive notifications.
+- One `Live<T>` can also be stored under multiple keys in the same group; each key is tracked independently.
 - Typed groups: `LiveGroup<string, IProperty>` — items typed without casting.
 - Shortcut: `LiveGroup<TKey>` = `LiveGroup<TKey, ILive>`.
 
@@ -99,6 +101,8 @@ using (group.Batch())
 ```
 
 - Nested batches safe — only outermost fires.
+- Group batches report a net delta from the state at batch entry to the state at batch exit.
+- Add then Remove of a new group key in the same batch produces no event.
 - Update then Remove in same batch → item removed from Updated.
 - Empty batch → no event.
 
@@ -133,6 +137,22 @@ group.DropAllSubscriptions();
 ```
 
 Subscribers are NOT notified about removal. New subscriptions after this call work normally.
+LiveKit's internal dependency tracking is not removed, so groups and computed values remain connected.
+
+`DropAllSubscriptions()` is an escape hatch. Prefer disposing the `Subscription` or
+`SubscriptionBag` owned by the consumer in normal lifetime management.
+
+## Performance probe
+
+Run the dependency-free microbenchmark:
+
+```bash
+dotnet run -c Release --project benchmarks/LiveKit.PerfProbe/LiveKit.PerfProbe.csproj
+```
+
+Single typed updates, collection add/remove notifications, built-in group propagation,
+and typed computed chains are allocation-free after setup. Untyped value notifications
+box value types. Batch payloads allocate storage proportional to the number of changed keys.
 
 ## Threading
 
@@ -150,7 +170,7 @@ Events fire on the thread that sets the value. UI dispatch is the consumer's res
 ```
 Interfaces:
   ILive               — object? Value + Changed
-  ILive<T> : ILive    — typed Value
+  ILive<T> : ILive    — typed Value + allocation-free ValueChanged
   ILiveCollection<T>  — Count + Changed(CollectionChange)
   ILiveGroup<TKey, T> — indexer + Changed(LiveGroupChange)
   ILiveGroup<TKey>     = ILiveGroup<TKey, ILive>
@@ -159,6 +179,7 @@ Payloads (readonly structs):
   LiveUpdate                — Source + Value
   CollectionChange<T>       — Added[] + Removed[]
   LiveGroupChange<TKey, T>  — Updated[] + Added[] + Removed[] + Replaced[]
+  ChangeList<T>             — allocation-free empty/single-item change list
 
 Implementations:
   Live<T>              — value + dedup + reentrance guard

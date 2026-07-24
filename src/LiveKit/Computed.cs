@@ -11,18 +11,17 @@ public interface ILiveComputed<T> : ILive<T>, IDisposable { }
 /// Created via <see cref="LiveComputedExtensions"/>. Not instantiated directly.
 /// <para>Eager evaluation: computes immediately on creation and on each dependency change.</para>
 /// <para>Dedup: if recomputed value equals previous — no Changed event, cascade stops.</para>
-/// <para>Circular dependency guard: throws if recursion depth exceeds limit.</para>
+/// <para>Circular/reentrant dependency guard: throws only when this computed value
+/// is entered again before its current computation finishes. Deep acyclic chains are supported.</para>
 /// <para>IDisposable: unsubscribes from all dependencies.</para>
 /// </summary>
-internal class ComputedLive<T> : ILiveComputed<T>
+internal class ComputedLive<T> : ILiveComputed<T>, ILiveChangeSignal
 {
     private readonly Func<T> _compute;
     private readonly List<Subscription> _subscriptions = new();
     private T _value;
     private bool _computing;
     private bool _disposed;
-    private const int MaxRecursionDepth = 10;
-    private static int _globalRecursionDepth;
 
     public T Value
     {
@@ -36,29 +35,41 @@ internal class ComputedLive<T> : ILiveComputed<T>
     object? ILive.Value => Value;
     public Type ValueType => typeof(T);
     public event Action<LiveUpdate>? Changed;
+    public event Action<T>? ValueChanged;
+    public event Action? Invalidated;
 
     internal ComputedLive(Func<T> compute, IEnumerable<ILive> dependencies)
     {
         _compute = compute;
         _value = compute();
 
-        foreach (var dep in dependencies)
-            _subscriptions.Add(dep.Subscribe(_ => Recompute()));
+        try
+        {
+            foreach (var dep in dependencies.Distinct<ILive>(ReferenceEqualityComparer.Instance))
+                _subscriptions.Add(dep.SubscribeInvalidated(Recompute));
+        }
+        catch
+        {
+            foreach (var subscription in _subscriptions)
+                subscription.Dispose();
+            _subscriptions.Clear();
+            throw;
+        }
+    }
+
+    internal ComputedLive(Func<T> compute, Func<Action, Subscription> subscribe)
+    {
+        _compute = compute;
+        _value = compute();
+        _subscriptions.Add(subscribe(Recompute));
     }
 
     private void Recompute()
     {
         if (_disposed) return;
-        if (_computing) return; // avoid reentrance from same Computed
-
-        _globalRecursionDepth++;
-        if (_globalRecursionDepth > MaxRecursionDepth)
-        {
-            _globalRecursionDepth--;
+        if (_computing)
             throw new InvalidOperationException(
-                $"Circular dependency detected in Computed<{typeof(T).Name}>. " +
-                $"Recursion depth exceeded {MaxRecursionDepth}.");
-        }
+                $"Circular or reentrant dependency detected in Computed<{typeof(T).Name}>.");
 
         _computing = true;
         try
@@ -67,13 +78,16 @@ internal class ComputedLive<T> : ILiveComputed<T>
             if (!EqualityComparer<T>.Default.Equals(_value, newValue))
             {
                 _value = newValue;
-                Changed?.Invoke(new LiveUpdate(this, newValue));
+                Invalidated?.Invoke();
+                ValueChanged?.Invoke(newValue);
+                var changed = Changed;
+                if (changed != null)
+                    changed(new LiveUpdate(this, newValue));
             }
         }
         finally
         {
             _computing = false;
-            _globalRecursionDepth--;
         }
     }
 
@@ -85,6 +99,8 @@ internal class ComputedLive<T> : ILiveComputed<T>
             sub.Dispose();
         _subscriptions.Clear();
         Changed = null;
+        ValueChanged = null;
+        Invalidated = null;
     }
 }
 
@@ -92,14 +108,18 @@ internal class ComputedLive<T> : ILiveComputed<T>
 /// Internal implementation of computed value derived from a collection + per-item selector.
 /// Subscribes to collection changes AND to selector(item) for each item.
 /// </summary>
-internal class CollectionComputedLive<TItem, TResult> : ILiveComputed<TResult>
+internal class CollectionComputedLive<TItem, TResult> : ILiveComputed<TResult>, ILiveChangeSignal
 {
     private readonly ILiveCollection<TItem> _source;
     private readonly Func<TItem, ILive>? _selector;
     private readonly Func<IEnumerable<TItem>, TResult> _aggregator;
-    private readonly Dictionary<TItem, Subscription> _itemSubs = new();
+    private readonly Dictionary<object, Queue<Subscription>> _itemSubscriptions =
+        new(typeof(TItem).IsValueType
+            ? EqualityComparer<object>.Default
+            : ReferenceEqualityComparer.Instance);
     private Subscription? _collectionSub;
     private TResult _value;
+    private bool _computing;
     private bool _disposed;
 
     public TResult Value
@@ -114,6 +134,8 @@ internal class CollectionComputedLive<TItem, TResult> : ILiveComputed<TResult>
     object? ILive.Value => Value;
     public Type ValueType => typeof(TResult);
     public event Action<LiveUpdate>? Changed;
+    public event Action<TResult>? ValueChanged;
+    public event Action? Invalidated;
 
     internal CollectionComputedLive(
         ILiveCollection<TItem> source,
@@ -123,17 +145,23 @@ internal class CollectionComputedLive<TItem, TResult> : ILiveComputed<TResult>
         _source = source;
         _selector = selector;
         _aggregator = aggregator;
-
-        // Subscribe to each existing item's property
-        if (_selector != null)
-            foreach (var item in source)
-                SubscribeToItem(item);
-
-        // Subscribe to collection changes
-        _collectionSub = source.Subscribe(OnCollectionChanged);
-
-        // Initial value
         _value = aggregator(source);
+
+        try
+        {
+            if (_selector != null)
+            {
+                foreach (var item in source)
+                    SubscribeToItem(item);
+            }
+
+            _collectionSub = source.Subscribe(OnCollectionChanged);
+        }
+        catch
+        {
+            DisposeSubscriptions();
+            throw;
+        }
     }
 
     private void OnCollectionChanged(CollectionChange<TItem> change)
@@ -152,28 +180,53 @@ internal class CollectionComputedLive<TItem, TResult> : ILiveComputed<TResult>
     private void SubscribeToItem(TItem item)
     {
         if (_selector == null || item == null) return;
-        var live = _selector(item);
-        _itemSubs[item] = live.Subscribe(_ => Recompute());
+        var live = _selector(item) ??
+                   throw new InvalidOperationException("The item selector returned null.");
+        var key = (object)item;
+        if (!_itemSubscriptions.TryGetValue(key, out var subscriptions))
+        {
+            subscriptions = new Queue<Subscription>();
+            _itemSubscriptions.Add(key, subscriptions);
+        }
+        subscriptions.Enqueue(live.SubscribeInvalidated(Recompute));
     }
 
     private void UnsubscribeFromItem(TItem item)
     {
         if (item == null) return;
-        if (_itemSubs.TryGetValue(item, out var sub))
-        {
-            sub.Dispose();
-            _itemSubs.Remove(item);
-        }
+        var key = (object)item;
+        if (!_itemSubscriptions.TryGetValue(key, out var subscriptions))
+            return;
+
+        subscriptions.Dequeue().Dispose();
+        if (subscriptions.Count == 0)
+            _itemSubscriptions.Remove(key);
     }
 
     private void Recompute()
     {
         if (_disposed) return;
-        var newValue = _aggregator(_source);
-        if (!EqualityComparer<TResult>.Default.Equals(_value, newValue))
+        if (_computing)
+            throw new InvalidOperationException(
+                $"Circular or reentrant dependency detected in collection Computed<{typeof(TResult).Name}>.");
+
+        _computing = true;
+        try
         {
-            _value = newValue;
-            Changed?.Invoke(new LiveUpdate(this, newValue));
+            var newValue = _aggregator(_source);
+            if (!EqualityComparer<TResult>.Default.Equals(_value, newValue))
+            {
+                _value = newValue;
+                Invalidated?.Invoke();
+                ValueChanged?.Invoke(newValue);
+                var changed = Changed;
+                if (changed != null)
+                    changed(new LiveUpdate(this, newValue));
+            }
+        }
+        finally
+        {
+            _computing = false;
         }
     }
 
@@ -181,11 +234,22 @@ internal class CollectionComputedLive<TItem, TResult> : ILiveComputed<TResult>
     {
         if (_disposed) return;
         _disposed = true;
-        _collectionSub?.Dispose();
-        foreach (var sub in _itemSubs.Values)
-            sub.Dispose();
-        _itemSubs.Clear();
+        DisposeSubscriptions();
         Changed = null;
+        ValueChanged = null;
+        Invalidated = null;
+    }
+
+    private void DisposeSubscriptions()
+    {
+        _collectionSub?.Dispose();
+        _collectionSub = null;
+        foreach (var subscriptions in _itemSubscriptions.Values)
+        {
+            foreach (var subscription in subscriptions)
+                subscription.Dispose();
+        }
+        _itemSubscriptions.Clear();
     }
 }
 
@@ -193,12 +257,14 @@ internal class CollectionComputedLive<TItem, TResult> : ILiveComputed<TResult>
 /// Internal implementation of computed value derived from a group.
 /// Group already auto-tracks item changes, so we just subscribe to group.Changed.
 /// </summary>
-internal class GroupComputedLive<TKey, TItem, TResult> : ILiveComputed<TResult>
+internal class GroupComputedLive<TKey, TItem, TResult> : ILiveComputed<TResult>, ILiveChangeSignal
+    where TKey : notnull
     where TItem : ILive
 {
     private readonly ILiveGroup<TKey, TItem> _source;
     private readonly Func<ILiveGroup<TKey, TItem>, TResult> _compute;
     private TResult _value;
+    private bool _computing;
     private bool _disposed;
 
     public TResult Value
@@ -213,6 +279,8 @@ internal class GroupComputedLive<TKey, TItem, TResult> : ILiveComputed<TResult>
     object? ILive.Value => Value;
     public Type ValueType => typeof(TResult);
     public event Action<LiveUpdate>? Changed;
+    public event Action<TResult>? ValueChanged;
+    public event Action? Invalidated;
 
     internal GroupComputedLive(ILiveGroup<TKey, TItem> source, Func<ILiveGroup<TKey, TItem>, TResult> compute)
     {
@@ -227,11 +295,27 @@ internal class GroupComputedLive<TKey, TItem, TResult> : ILiveComputed<TResult>
     private void Recompute()
     {
         if (_disposed) return;
-        var newValue = _compute(_source);
-        if (!EqualityComparer<TResult>.Default.Equals(_value, newValue))
+        if (_computing)
+            throw new InvalidOperationException(
+                $"Circular or reentrant dependency detected in group Computed<{typeof(TResult).Name}>.");
+
+        _computing = true;
+        try
         {
-            _value = newValue;
-            Changed?.Invoke(new LiveUpdate(this, newValue));
+            var newValue = _compute(_source);
+            if (!EqualityComparer<TResult>.Default.Equals(_value, newValue))
+            {
+                _value = newValue;
+                Invalidated?.Invoke();
+                ValueChanged?.Invoke(newValue);
+                var changed = Changed;
+                if (changed != null)
+                    changed(new LiveUpdate(this, newValue));
+            }
+        }
+        finally
+        {
+            _computing = false;
         }
     }
 
@@ -241,6 +325,8 @@ internal class GroupComputedLive<TKey, TItem, TResult> : ILiveComputed<TResult>
         _disposed = true;
         _source.Changed -= OnGroupChanged;
         Changed = null;
+        ValueChanged = null;
+        Invalidated = null;
     }
 }
 
@@ -259,7 +345,9 @@ public static class LiveComputedExtensions
     public static ILiveComputed<TResult> Computed<T, TResult>(
         this ILive<T> source,
         Func<T, TResult> selector)
-        => new ComputedLive<TResult>(() => selector(((ILive<T>)source).Value), new[] { source });
+        => new ComputedLive<TResult>(
+            () => selector(source.Value),
+            recompute => source.SubscribeInvalidated(recompute));
 
     /// <summary>
     /// Derive a new value from multiple sources. Recomputes when any dependency changes.
@@ -305,6 +393,7 @@ public static class LiveComputedExtensions
     public static ILiveComputed<TResult> ComputedAggregate<TKey, TItem, TResult>(
         this ILiveGroup<TKey, TItem> source,
         Func<ILiveGroup<TKey, TItem>, TResult> compute)
+        where TKey : notnull
         where TItem : ILive
         => new GroupComputedLive<TKey, TItem, TResult>(source, compute);
 }

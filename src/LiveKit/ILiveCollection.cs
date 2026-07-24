@@ -8,7 +8,7 @@ public interface ILiveCollection<T> : IEnumerable<T>
 {
     /// <summary>Current number of items. Reflects immediate state (even inside batch).</summary>
     int Count { get; }
-    
+
     /// <summary>
     /// Fires when items are added or removed.
     /// <para>Single event per mutation (or per batch). Carries Added[] and Removed[] lists.</para>
@@ -24,15 +24,27 @@ public interface ILiveCollection<T> : IEnumerable<T>
 public readonly struct CollectionChange<T>
 {
     /// <summary>Items that were added in this change.</summary>
-    public IReadOnlyList<T> Added { get; }
-    
+    public ChangeList<T> Added { get; }
+
     /// <summary>Items that were removed in this change.</summary>
-    public IReadOnlyList<T> Removed { get; }
-    
+    public ChangeList<T> Removed { get; }
+
     /// <summary>True if anything changed.</summary>
     public bool HasChanges => Added.Count > 0 || Removed.Count > 0;
 
     internal CollectionChange(IReadOnlyList<T> added, IReadOnlyList<T> removed)
+    {
+        Added = new ChangeList<T>(added);
+        Removed = new ChangeList<T>(removed);
+    }
+
+    internal static CollectionChange<T> OnlyAdded(T item) =>
+        new(ChangeList<T>.Single(item), default);
+
+    internal static CollectionChange<T> OnlyRemoved(T item) =>
+        new(default, ChangeList<T>.Single(item));
+
+    private CollectionChange(ChangeList<T> added, ChangeList<T> removed)
     {
         Added = added;
         Removed = removed;
