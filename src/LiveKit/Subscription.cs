@@ -12,8 +12,9 @@ public sealed class Subscription : IDisposable
 
     public void Dispose()
     {
-        _dispose?.Invoke();
+        var dispose = _dispose;
         _dispose = null;
+        dispose?.Invoke();
     }
 }
 
@@ -29,8 +30,12 @@ public class SubscriptionBag : IDisposable
 
     public void Add(IDisposable subscription)
     {
+        ArgumentNullException.ThrowIfNull(subscription);
         if (_disposed)
+        {
+            subscription.Dispose();
             throw new ObjectDisposedException(nameof(SubscriptionBag));
+        }
         _items.Add(subscription);
     }
 
@@ -38,9 +43,21 @@ public class SubscriptionBag : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        List<Exception>? errors = null;
         foreach (var item in _items)
-            item.Dispose();
+        {
+            try
+            {
+                item.Dispose();
+            }
+            catch (Exception error)
+            {
+                (errors ??= new List<Exception>()).Add(error);
+            }
+        }
         _items.Clear();
+        if (errors != null)
+            throw new AggregateException("One or more subscriptions failed to dispose.", errors);
     }
 }
 
@@ -49,6 +66,19 @@ public class SubscriptionBag : IDisposable
 /// </summary>
 public static class LiveExtensions
 {
+    internal static Subscription SubscribeInvalidated(this ILive source, Action handler)
+    {
+        if (source is ILiveChangeSignal signal)
+        {
+            signal.Invalidated += handler;
+            return new Subscription(() => signal.Invalidated -= handler);
+        }
+
+        void OnChanged(LiveUpdate _) => handler();
+        source.Changed += OnChanged;
+        return new Subscription(() => source.Changed -= OnChanged);
+    }
+
     /// <summary>Subscribe to future changes only (untyped).</summary>
     public static Subscription Subscribe(this ILive source, Action<LiveUpdate> handler)
     {
@@ -63,17 +93,25 @@ public static class LiveExtensions
     /// </summary>
     public static Subscription SubscribeWithCurrent(this ILive source, Action<LiveUpdate> handler)
     {
-        handler(new LiveUpdate(source, source.Value));
         source.Changed += handler;
-        return new Subscription(() => source.Changed -= handler);
+        var subscription = new Subscription(() => source.Changed -= handler);
+        try
+        {
+            handler(new LiveUpdate(source, source.Value));
+            return subscription;
+        }
+        catch
+        {
+            subscription.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Subscribe to typed value changes — handler receives T directly, no casting.</summary>
     public static Subscription Subscribe<T>(this ILive<T> source, Action<T> handler)
     {
-        void OnChanged(LiveUpdate u) => handler((T)u.Value!);
-        source.Changed += OnChanged;
-        return new Subscription(() => source.Changed -= OnChanged);
+        source.ValueChanged += handler;
+        return new Subscription(() => source.ValueChanged -= handler);
     }
 
     /// <summary>
@@ -82,10 +120,18 @@ public static class LiveExtensions
     /// </summary>
     public static Subscription SubscribeWithCurrent<T>(this ILive<T> source, Action<T> handler)
     {
-        handler(source.Value);
-        void OnChanged(LiveUpdate u) => handler((T)u.Value!);
-        source.Changed += OnChanged;
-        return new Subscription(() => source.Changed -= OnChanged);
+        source.ValueChanged += handler;
+        var subscription = new Subscription(() => source.ValueChanged -= handler);
+        try
+        {
+            handler(source.Value);
+            return subscription;
+        }
+        catch
+        {
+            subscription.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Subscribe to collection changes (add/remove).</summary>
@@ -99,6 +145,7 @@ public static class LiveExtensions
     /// <summary>Subscribe to group changes (update/add/remove/replace).</summary>
     public static Subscription Subscribe<TKey, TItem>(
         this ILiveGroup<TKey, TItem> source, Action<LiveGroupChange<TKey, TItem>> handler)
+        where TKey : notnull
         where TItem : ILive
     {
         source.Changed += handler;
@@ -117,16 +164,33 @@ public static class LiveExtensions
     {
         var innerBag = new SubscriptionBag();
 
-        void OnChanged(LiveUpdate u)
+        void OnChanged(T value)
         {
             innerBag.Dispose();
             innerBag = new SubscriptionBag();
-            builder((T)u.Value!, innerBag);
+            try
+            {
+                builder(value, innerBag);
+            }
+            catch
+            {
+                innerBag.Dispose();
+                innerBag = new SubscriptionBag();
+                throw;
+            }
         }
 
-        builder(source.Value, innerBag);
+        try
+        {
+            builder(source.Value, innerBag);
+        }
+        catch
+        {
+            innerBag.Dispose();
+            throw;
+        }
 
-        var outerSub = source.Subscribe(OnChanged);
+        var outerSub = source.Subscribe((Action<T>)OnChanged);
 
         return new NestedSubscription(outerSub, () => innerBag.Dispose());
     }

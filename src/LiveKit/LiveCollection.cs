@@ -19,7 +19,7 @@ public class LiveCollection<T> : ILiveCollection<T>
 
     /// <inheritdoc/>
     public int Count => _items.Count;
-    
+
     /// <inheritdoc/>
     public event Action<CollectionChange<T>>? Changed;
 
@@ -32,19 +32,23 @@ public class LiveCollection<T> : ILiveCollection<T>
         if (_batchDepth > 0)
             _pendingAdded!.Add(item);
         else
-            Changed?.Invoke(new CollectionChange<T>(new[] { item }, Array.Empty<T>()));
+            Changed?.Invoke(CollectionChange<T>.OnlyAdded(item));
     }
 
     /// <summary>Remove first occurrence. Returns false if not found (no event).</summary>
     public bool Remove(T item)
     {
-        if (!_items.Remove(item))
+        var index = _items.IndexOf(item);
+        if (index < 0)
             return false;
 
+        var removedItem = _items[index];
+        _items.RemoveAt(index);
+
         if (_batchDepth > 0)
-            _pendingRemoved!.Add(item);
+            _pendingRemoved!.Add(removedItem);
         else
-            Changed?.Invoke(new CollectionChange<T>(Array.Empty<T>(), new[] { item }));
+            Changed?.Invoke(CollectionChange<T>.OnlyRemoved(removedItem));
         return true;
     }
 
@@ -66,16 +70,20 @@ public class LiveCollection<T> : ILiveCollection<T>
     /// <summary>Add multiple items — one Changed event with all in Added[].</summary>
     public void AddRange(IEnumerable<T> items)
     {
+        ArgumentNullException.ThrowIfNull(items);
+        var materialized = items.ToArray();
         using (Batch())
-            foreach (var item in items)
+            foreach (var item in materialized)
                 Add(item);
     }
 
     /// <summary>Remove multiple items — one Changed event. Items not in collection are silently skipped.</summary>
     public void RemoveRange(IEnumerable<T> items)
     {
+        ArgumentNullException.ThrowIfNull(items);
+        var materialized = items.ToArray();
         using (Batch())
-            foreach (var item in items)
+            foreach (var item in materialized)
                 Remove(item);
     }
 
@@ -84,10 +92,12 @@ public class LiveCollection<T> : ILiveCollection<T>
     /// </summary>
     public void ReplaceAll(IEnumerable<T> newItems)
     {
+        ArgumentNullException.ThrowIfNull(newItems);
+        var materialized = newItems.ToArray();
         using (Batch())
         {
             Clear();
-            foreach (var item in newItems)
+            foreach (var item in materialized)
                 Add(item);
         }
     }
@@ -111,6 +121,8 @@ public class LiveCollection<T> : ILiveCollection<T>
 
     private void EndBatch()
     {
+        if (_batchDepth <= 0)
+            throw new InvalidOperationException("No active batch to end.");
         if (--_batchDepth > 0) return;
 
         var added = _pendingAdded!;
@@ -123,11 +135,23 @@ public class LiveCollection<T> : ILiveCollection<T>
             Changed?.Invoke(change);
     }
 
-    public readonly struct BatchScope : IDisposable
+    public sealed class BatchScope : IDisposable
     {
-        private readonly LiveCollection<T> _owner;
-        internal BatchScope(LiveCollection<T> owner) { _owner = owner; _owner.StartBatch(); }
-        public void Dispose() => _owner.EndBatch();
+        private LiveCollection<T>? _owner;
+
+        internal BatchScope(LiveCollection<T> owner)
+        {
+            _owner = owner;
+            owner.StartBatch();
+        }
+
+        public void Dispose()
+        {
+            var owner = _owner;
+            if (owner == null) return;
+            _owner = null;
+            owner.EndBatch();
+        }
     }
 
     // ── Snapshot ──────────────────────────────────────────────
